@@ -23,16 +23,16 @@
 #include <kpmodule.h>
 #include <uapi/asm-generic/errno.h>
 
-/* --- uid ranges, mirrored from the LKM's routine.h ------------------- */
-
 /* Single source of truth for the human-readable module version: used both
  * for KPM_VERSION() (the loader-visible metadata) and for the `status`
  * control0 reply, so the two can never drift apart. This is independent of
  * the Makefile's FGETPRIORITY_VERSION, which only names the output file. */
-#define FGP_KPM_VERSION "0.0.4-kpm2"
+#define FGP_KPM_VERSION "0.0.5-kpm1"
+
+/* --- uid ranges, mirrored from the upstream LKM's routine.h ---------- */
 
 #define MIN_APP_PROCESS_UID      10000
-#define MIN_ISOLATED_PROCESS_UID 90000
+#define MAX_APP_PROCESS_UID      19999
 #define AID_USER_OFFSET          100000
 
 /* (uid_t)-1 is unmappable; it cannot own tasks, so find_user() will miss and

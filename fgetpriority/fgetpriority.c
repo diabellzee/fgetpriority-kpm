@@ -1,7 +1,61 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * fgetpriority — KPM port
+ *
+ * Original LKM filtered sys_getpriority / sys_setpriority / sys_ioprio_get /
+ * sys_ioprio_set by self-patching ARM64 B/BL call sites (routine_raw.c) to
+ * redirect find_user() to a shadow gphook_find_user(), with a kprobe
+ * fallback (routine_kp.c) that rewrote find_user()'s first argument before
+ * the real function ran.
+ *
+ * KernelPatch already does inline function hooking for us (hook_wrap), so
+ * this port keeps only the kprobe-style strategy: hook find_user() once and
+ * rewrite its kuid_t argument in the "before" callback. Because hook_wrap
+ * patches find_user() itself rather than its call sites, every caller
+ * (sys_getpriority, sys_setpriority, sys_ioprio_get, sys_ioprio_set) is
+ * covered automatically — the LKM's four separate call-site patches are not
+ * needed here.
+ *
+ * SYNCED AGAINST UPSTREAM as of the "arm64_branch_patch.h" rename release:
+ *   - Upstream replaced its old namespace-aware isolated/work-profile uid
+ *     translation (current_cred()->user_ns, make_kuid/from_kuid) with a
+ *     plain MIN/MAX_APP_PROCESS_UID range check (no more
+ *     MIN_ISOLATED_PROCESS_UID branch). That's exactly the simplification
+ *     we'd already made here for lack of safe struct access, so this KPM's
+ *     filter is now functionally closer to upstream than before, not
+ *     further — we've only added the new MAX_APP_PROCESS_UID upper bound
+ *     to match (see fgp_should_swap below).
+ *   - Upstream added get_owner_of_app_zygote_uid() in routine.h (walks
+ *     for_each_process to find an app-zygote child's owning uid), but it is
+ *     not called from anywhere yet (dead code upstream, presumably for a
+ *     not-yet-wired-up app-zygote case). Nothing to port until upstream
+ *     actually uses it — and when they do, note it needs task_uid()/
+ *     for_each_process, which (like the dropped user_ns translation) touch
+ *     raw task_struct/cred layout we can't safely access here without a
+ *     verified per-device offset.
+ *   - routine_raw.c's changes (arm64_b_or_bl_patch rename, the
+ *     gp_free_uid/asm-barrier anti-detection trick, self-recursive-symbol
+ *     patching) are all about the LKM's own ARM64 call-site self-patching
+ *     mechanism, which this KPM doesn't use at all (hook_wrap replaces all
+ *     of it), so none of that applies here either.
+ *
+ * KNOWN DEVIATION FROM THE LKM (see fgetpriority.h / README for detail):
+ *   - The is_seccomp_enabled() gate (TIF_SECCOMP) is NOT ported: thread_info
+ *     flag layout isn't exposed in this KPM build environment (only
+ *     forward-declared structs, to avoid guessing per-kernel-version
+ *     offsets — wrong guesses here are how kernel modules crash devices).
+ *     Since the filter already requires both uids to be in
+ *     [MIN_APP_PROCESS_UID, MAX_APP_PROCESS_UID], dropping this only widens
+ *     the filter to app-uid callers that aren't currently seccomp-filtered,
+ *     which in practice is rare on Android (zygote-spawned app processes
+ *     are seccomp-filtered by design).
+ * This can be added back with hook-based struct-offset resolution if you
+ * have a specific target kernel source to resolve offsets against safely.
+ */
 
 #include <linux/kernel.h>
 #include <linux/printk.h>
+
 #include "fgetpriority.h"
 
 KPM_NAME("fgetpriority");
@@ -26,15 +80,15 @@ static __always_inline bool fgp_should_swap(uid_t who)
 {
     uid_t cuid = current_uid();
 
-    /* only filter appuid <-> appuid calls */
-    if (cuid < MIN_APP_PROCESS_UID || who < MIN_APP_PROCESS_UID)
-        return false;
-
     if (cuid >= AID_USER_OFFSET)
         cuid %= AID_USER_OFFSET;
+    if (cuid < MIN_APP_PROCESS_UID || cuid > MAX_APP_PROCESS_UID)
+        return false;
 
     if (who >= AID_USER_OFFSET)
         who %= AID_USER_OFFSET;
+    if (who < MIN_APP_PROCESS_UID || who > MAX_APP_PROCESS_UID)
+        return false;
 
     if (cuid == who)
         return false;
@@ -80,11 +134,6 @@ static long fgetpriority_init(const char *args, const char *event, void *__user 
         fgp_err("cannot find find_user\n");
         return -ENOENT;
     }
-    /* %p (hashed), not %px: a module whose entire purpose is hiding things
-     * from userspace shouldn't be the one leaking a real, KASLR-defeating
-     * kernel address into dmesg, which unprivileged processes can often
-     * still read depending on kptr_restrict/dmesg_restrict. */
-    fgp_log("find_user resolved @ %p\n", g_find_user_addr);
 
     err = hook_wrap1(g_find_user_addr, before_find_user, NULL, NULL);
     if (err) {
@@ -92,6 +141,12 @@ static long fgetpriority_init(const char *args, const char *event, void *__user 
         return -EAGAIN;
     }
     g_hooked = true;
+
+    /* %p (hashed), not %px: a module whose entire purpose is hiding things
+     * from userspace shouldn't be the one leaking a real, KASLR-defeating
+     * kernel address into dmesg, which unprivileged processes can often
+     * still read depending on kptr_restrict/dmesg_restrict. */
+    fgp_log("find_user resolved @ %p\n", g_find_user_addr);
 
     fgp_log("init: ok!\n");
     return 0;
